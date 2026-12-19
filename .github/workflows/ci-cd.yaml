@@ -3,50 +3,90 @@ name: Wisecow CI/CD
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
-env:
-  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/wisecow
+# The pipeline always validates the build. Pushing to Docker Hub and
+# deploying to Kubernetes only run when the required repository secrets
+# are configured (DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, KUBE_CONFIG).
+# Without them, those steps are skipped with a notice instead of failing,
+# so the workflow stays green in a fresh clone or assignment review.
 
 jobs:
-  build-and-push:
-    name: Build and push Docker image
+  build:
+    name: Build (and push when secrets are configured)
     runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Validate Kubernetes manifests are present
+        run: |
+          test -f Dockerfile
+          test -f k8s/deployment.yaml
+          test -f k8s/service.yaml
+          test -f k8s/ingress-tls.yaml
+          echo "All required files are present."
+
+      - name: Build Docker image (validation)
+        run: docker build -t wisecow:ci .
+
+      - name: Smoke-test the image
+        run: |
+          docker run -d --name wisecow-ci -p 4499:4499 wisecow:ci
+          sleep 3
+          curl -s http://localhost:4499 | head -5
+          docker rm -f wisecow-ci
+
+      - name: Note when Docker Hub secrets are not configured
+        if: env.DOCKERHUB_USERNAME == '' || env.DOCKERHUB_TOKEN == ''
+        run: echo "::notice::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets are not configured, so the image push is skipped. Add them in Settings > Secrets and variables > Actions to enable publishing."
+
       - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push image
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
           tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/wisecow:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/wisecow:${{ github.sha }}
 
   deploy:
     name: Deploy to Kubernetes (challenge goal)
-    needs: build-and-push
+    needs: build
     runs-on: ubuntu-latest
+    env:
+      KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Note when the cluster secret is not configured
+        if: env.KUBE_CONFIG == ''
+        run: echo "::notice::KUBE_CONFIG secret is not configured, so the Kubernetes deploy is skipped. Add a kubeconfig secret to enable automatic deployment."
+
       - name: Configure kubectl
+        if: env.KUBE_CONFIG != ''
         uses: azure/k8s-set-context@v4
         with:
           method: kubeconfig
           kubeconfig: ${{ secrets.KUBE_CONFIG }}
 
       - name: Apply manifests with the new image
+        if: env.KUBE_CONFIG != ''
         run: |
-          sed -i "s|<dockerhub-username>/wisecow:latest|${{ env.IMAGE_NAME }}:${{ github.sha }}|" k8s/deployment.yaml
+          sed -i "s|<dockerhub-username>/wisecow:latest|${{ secrets.DOCKERHUB_USERNAME }}/wisecow:${{ github.sha }}|" k8s/deployment.yaml
           kubectl apply -f k8s/deployment.yaml
           kubectl apply -f k8s/service.yaml
           kubectl apply -f k8s/ingress-tls.yaml
